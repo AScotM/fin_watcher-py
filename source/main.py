@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 
 import argparse
+import math
+import unicodedata
 import collections
 import concurrent.futures
 import dataclasses
@@ -21,7 +23,7 @@ import threading
 import time
 from typing import Any, Deque, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple
 
-VERSION = "2.1.0"
+VERSION = "3.0.0"
 TCP4 = "/proc/net/tcp"
 TCP6 = "/proc/net/tcp6"
 SOCKET_PATTERN = re.compile(r"^socket:\[(\d+)\]$")
@@ -63,11 +65,12 @@ def decode_endpoint(value: str, family: int) -> Tuple[str, int]:
     if family == socket.AF_INET:
         if len(address) != 4:
             raise ValueError("invalid IPv4 endpoint length")
-        address = address[::-1]
+        address = address[::-1] if sys.byteorder == "little" else address
     elif family == socket.AF_INET6:
         if len(address) != 16:
             raise ValueError("invalid IPv6 endpoint length")
-        address = b"".join(address[i:i + 4][::-1] for i in range(0, 16, 4))
+        if sys.byteorder == "little":
+            address = b"".join(address[i:i + 4][::-1] for i in range(0, 16, 4))
     else:
         raise ValueError("unsupported address family")
     port = int(port_hex, 16)
@@ -109,7 +112,7 @@ class SocketRecord:
 
     @property
     def key(self) -> Tuple[Any, ...]:
-        return (self.tuple_key, self.inode) if self.inode else (self.tuple_key, 0)
+        return (self.tuple_key, self.inode)
 
     @property
     def local(self) -> str:
@@ -205,6 +208,7 @@ class CycleResult:
     counts: Dict[str, int]
     total_tracked: int
     total_disappeared: int
+    evicted: int = 0
 
 
 class ProcReader:
@@ -345,7 +349,8 @@ class ReverseDNS:
                 cached = self._cache.get(ip)
                 if cached and now - cached[0] < self.ttl:
                     names[ip] = cached[1]
-        missing = sorted(ips.difference(names))
+        # Bound submitted work to one batch, not the entire socket table.
+        missing = sorted(ips.difference(names))[:self.workers]
         if missing:
             with concurrent.futures.ThreadPoolExecutor(max_workers=self.workers) as pool:
                 futures = {pool.submit(self._lookup, ip): ip for ip in missing}
@@ -367,10 +372,10 @@ class ReverseDNS:
                 for future in pending:
                     future.cancel()
                 with self._lock:
-                    for ip, name in names.items():
-                        self._cache[ip] = (time.monotonic(), name)
-                    if len(self._cache) > 10000:
-                        self._cache = {k: v for k, v in self._cache.items() if now - v[0] < self.ttl}
+                    for ip in missing:
+                        self._cache[ip] = (time.monotonic(), names.get(ip, ""))
+                    while len(self._cache) > 10000:
+                        del self._cache[next(iter(self._cache))]
         return [dataclasses.replace(record, hostname=names.get(record.remote_ip, "")) for record in records]
 
 
@@ -442,20 +447,22 @@ class ConnectionTracker:
                 disappeared.append(tracked)
                 self.retired.append((snapshot.monotonic, tracked))
                 self.total_disappeared += 1
-        self._prune(snapshot.monotonic)
+        evicted = self._prune(snapshot.monotonic)
         counts = dict(collections.Counter(conn.record.state for conn in self.active.values()))
         return CycleResult(
             snapshot, list(self.active.values()), appeared, changed, disappeared,
-            counts, self.total_seen, self.total_disappeared
+            counts, self.total_seen, self.total_disappeared, evicted
         )
 
-    def _prune(self, now: float) -> None:
+    def _prune(self, now: float) -> int:
+        evicted = max(0, len(self.active) - self.max_tracked)
         while self.retired and (now - self.retired[0][0] > self.retention_seconds or len(self.retired) > self.max_tracked):
             self.retired.popleft()
         if len(self.active) > self.max_tracked:
             victims = sorted(self.active.items(), key=lambda pair: pair[1].last_seen)
             for key, _ in victims[:len(self.active) - self.max_tracked]:
                 self.active.pop(key, None)
+        return evicted
 
     def recent(self) -> List[TrackedConnection]:
         return [tracked for _, tracked in self.retired]
@@ -511,35 +518,96 @@ class Filters:
 
 
 class Metrics:
+    """Rates cover observed intervals, never the initial inventory."""
+
     def __init__(self, window_seconds: float = 60.0):
         self.window_seconds = window_seconds
-        self.samples: Deque[Tuple[float, int, int, int, int]] = collections.deque()
+        self.samples = collections.deque(maxlen=10000)
+        self.previous = None
 
     def add(self, result: CycleResult) -> Dict[str, Any]:
         now = result.snapshot.monotonic
-        self.samples.append((now, len(result.active), len(result.appeared), len(result.changed), len(result.disappeared)))
-        while self.samples and now - self.samples[0][0] > self.window_seconds:
+        complete = not (result.snapshot.errors or result.snapshot.truncated or result.evicted)
+        if not complete or self.previous is None or not self.previous[1]:
+            self.samples.clear()
+        elif now > self.previous[0]:
+            self.samples.append((self.previous[0], now, len(result.active),
+                                 len(result.appeared), len(result.changed), len(result.disappeared)))
+        self.previous = (now, complete)
+        while self.samples and self.samples[0][0] < now - self.window_seconds:
             self.samples.popleft()
-        counts = [sample[1] for sample in self.samples]
-        duration = max(0.001, now - self.samples[0][0]) if self.samples else 0.001
+        duration = sum(row[1] - row[0] for row in self.samples)
+        counts = [row[2] for row in self.samples]
+        appeared = sum(row[3] for row in self.samples)
+        gone = sum(row[5] for row in self.samples)
         return {
             "window_seconds": round(duration, 3),
             "sample_count": len(self.samples),
-            "active_mean": round(statistics.fmean(counts), 2) if counts else 0,
-            "active_peak": max(counts, default=0),
-            "appeared": sum(sample[2] for sample in self.samples),
-            "transitions": sum(sample[3] for sample in self.samples),
-            "disappeared": sum(sample[4] for sample in self.samples),
-            "appearance_rate_per_second": round(sum(sample[2] for sample in self.samples) / duration, 3),
-            "disappearance_rate_per_second": round(sum(sample[4] for sample in self.samples) / duration, 3)
+            "active_mean": round(statistics.fmean(counts), 2) if counts else len(result.active),
+            "active_peak": max(counts, default=len(result.active)),
+            "appeared": appeared,
+            "transitions": sum(row[4] for row in self.samples),
+            "disappeared": gone,
+            "appearance_rate_per_second": round(appeared / duration, 3) if duration else None,
+            "disappearance_rate_per_second": round(gone / duration, 3) if duration else None,
         }
+
+
+def terminal_safe(value: str) -> str:
+    """Remove control and formatting characters from untrusted labels."""
+    return "".join(c if not unicodedata.category(c).startswith("C") else "?" for c in value)
+
+
+class KernelStats:
+    """Read namespace-wide TCP counters; gauges are never differentiated."""
+
+    COUNTERS = ("ActiveOpens", "PassiveOpens", "AttemptFails", "EstabResets",
+                "InSegs", "OutSegs", "RetransSegs", "InErrs", "OutRsts")
+
+    def __init__(self, root="/proc/net"):
+        self.root = pathlib.Path(root)
+        self.previous = {}
+        self.previous_time = None
+
+    @staticmethod
+    def paired(text):
+        result = {}
+        lines = text.splitlines()
+        for header, values in zip(lines[::2], lines[1::2]):
+            h, v = header.split(), values.split()
+            if not h or not v or h[0] != v[0] or len(h) != len(v):
+                raise ValueError("invalid paired kernel statistics")
+            result[h[0].rstrip(":")] = dict(zip(h[1:], map(int, v[1:])))
+        return result
+
+    def collect(self, now):
+        data, errors = {}, []
+        for filename in ("snmp", "netstat"):
+            try:
+                data.update(self.paired((self.root / filename).read_text()))
+            except (OSError, ValueError) as exc:
+                errors.append(f"{filename}: {exc}")
+        try:
+            data["sockstat"] = (self.root / "sockstat").read_text().splitlines()
+        except OSError as exc:
+            errors.append(str(exc))
+        tcp = data.get("Tcp", {})
+        elapsed = now - self.previous_time if self.previous_time is not None else 0
+        rates = {}
+        for key in self.COUNTERS:
+            before, after = self.previous.get(key), tcp.get(key)
+            rates[key] = round((after-before)/elapsed, 3) if elapsed > 0 and before is not None and after is not None and after >= before else None
+        self.previous, self.previous_time = tcp, now
+        return {"values": data, "tcp_rates_per_second": rates, "errors": errors}
 
 
 class Reporter:
     def __init__(self, args: argparse.Namespace):
         self.args = args
         self.is_tty = sys.stdout.isatty()
-        self.color = not args.no_color and self.is_tty and args.format == "table"
+        self.color = not args.no_color and self.is_tty and args.format == "table" and not os.getenv("NO_COLOR") and os.getenv("TERM") != "dumb"
+        self.kernel = None
+        self.history = collections.deque(maxlen=40)
         self.header_count = 0
         self.diagnostic_report: Optional[DiagnosticReport] = None
 
@@ -570,7 +638,7 @@ class Reporter:
                 row += [str(conn.transitions)]
             if self.args.resolve:
                 row += [record.hostname]
-            rows.append(row)
+            rows.append([terminal_safe(value) for value in row])
         return headers, rows
 
     def _table(self, connections: Sequence[TrackedConnection], now: float) -> None:
@@ -619,6 +687,7 @@ class Reporter:
                 "total_disappeared": result.total_disappeared,
                 "malformed_records": snapshot.malformed, "truncated": snapshot.truncated,
                 "errors": snapshot.errors, "metrics": dict(metrics),
+                "evicted": result.evicted, "kernel": self.kernel,
                 "connections": [conn.as_dict(snapshot.monotonic, self.args.show_state_history or self.args.show_fin_details) for conn in connections]
             }
             if self.diagnostic_report is not None:
@@ -634,6 +703,18 @@ class Reporter:
         if self.args.clear_screen and self.is_tty and self.args.watch > 0:
             print("\033[2J\033[H", end="")
         print(f"FIN Watcher v{VERSION} | {snapshot.timestamp} | cycle {cycle}")
+        if self.args.dashboard:
+            self.history.append(len(result.active))
+            peak = max(self.history, default=1) or 1
+            print("  ◈ TCP LIFECYCLE OBSERVATORY")
+            print("  History: " + "".join("▁▂▃▄▅▆▇█"[min(7, int(n / peak * 7))] for n in self.history))
+            for state, count in sorted(result.counts.items()):
+                bar = "█" * round(24 * count / max(1, len(result.active)))
+                print(f"  {state:14} {bar:24} {count:6}")
+        if result.evicted:
+            print(f"Warning: {result.evicted} active records evicted by tracking limit", file=sys.stderr)
+        if self.kernel is not None:
+            print("Kernel TCP rates/s: " + str(self.kernel["tcp_rates_per_second"]))
         print("TCP socket-state observation via /proc; no FIN packet capture")
         print(f"Active: {len(result.active)} | Matching: {len(connections)} | New: {len(result.appeared)} | Changed: {len(result.changed)} | Gone: {len(result.disappeared)}")
         print("States: " + (", ".join(f"{state}={count}" for state, count in sorted(result.counts.items())) or "none"))
@@ -647,6 +728,8 @@ class Reporter:
             self._table(connections, snapshot.monotonic)
             if self.args.show_fin_details or self.args.show_state_history:
                 self._details(connections, snapshot.monotonic)
+        if self.diagnostic_report is not None:
+            print("\n".join(terminal_safe(line) for line in DiagnosticFormatter.render(self.diagnostic_report, self.args.diagnostic_examples).splitlines()))
         if self.args.events:
             for conn in result.disappeared:
                 print(f"DISAPPEARED {conn.record.local} -> {conn.record.remote} ({conn.record.state}, last observed)")
@@ -893,8 +976,8 @@ class DiagnosticAnalyzer:
                 "This is a snapshot indicator, not a measured packet retransmission rate.",
                 retransmitting
             ))
-        appearance_rate = float(metrics.get("appearance_rate_per_second", 0.0))
-        if appearance_rate >= self.high_churn:
+        appearance_rate = metrics.get("appearance_rate_per_second")
+        if appearance_rate is not None and appearance_rate >= self.high_churn:
             findings.append(DiagnosticFinding(
                 "HIGH_CHURN", "info", "High observed connection churn",
                 "New socket observations per second exceed the configured threshold.",
@@ -1022,7 +1105,9 @@ class DiagnosticArchive:
         if self.path.exists() and self.path.stat().st_size + len(encoded.encode("utf-8")) > self.max_bytes:
             rotated = self.path.with_name(self.path.name + ".1")
             self.path.replace(rotated)
-        with self.path.open("a", encoding="utf-8") as handle:
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            os.fchmod(handle.fileno(), 0o600)
             handle.write(encoded)
             handle.flush()
 
@@ -1061,6 +1146,13 @@ def bounded_integer(value: str) -> int:
     parsed = int(value)
     if not 1 <= parsed <= 1000000:
         raise argparse.ArgumentTypeError("must be between 1 and 1000000")
+    return parsed
+
+
+def positive_archive_size(value: str) -> int:
+    parsed = int(value)
+    if not 1 <= parsed <= 1073741824:
+        raise argparse.ArgumentTypeError("archive size must be 1 byte to 1 GiB")
     return parsed
 
 
@@ -1113,7 +1205,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--stale-threshold", type=nonnegative_float, default=120.0)
     parser.add_argument("--churn-threshold", type=nonnegative_float, default=50.0)
     parser.add_argument("--diagnostic-archive", default="")
-    parser.add_argument("--archive-max-bytes", type=bounded_integer, default=10485760)
+    parser.add_argument("--archive-max-bytes", type=positive_archive_size, default=10485760)
+    parser.add_argument("--dashboard", action="store_true")
+    parser.add_argument("--kernel-stats", action="store_true")
+    parser.add_argument("--eco", action="store_true")
     parser.add_argument("--config", metavar="FILE")
     return parser
 
@@ -1148,6 +1243,10 @@ def load_arguments(argv: Optional[Sequence[str]] = None) -> argparse.Namespace:
     args = parser.parse_args(argv)
     if args.once:
         args.watch = 0.0
+    if args.eco and args.watch:
+        args.watch = max(5.0, args.watch)
+    if args.format == "json" and args.watch and args.cycles != 1:
+        parser.error("use --format jsonl for multiple cycles")
     args.clear_screen = not args.no_clear_screen
     if args.watch and args.watch < 0.1:
         parser.error("watch interval must be at least 0.1 seconds")
@@ -1175,6 +1274,7 @@ def run(args: argparse.Namespace) -> int:
     dns = ReverseDNS(args.dns_ttl, args.max_dns, args.resolve_timeout)
     tracker = ConnectionTracker(args.history_limit, args.retention, args.max_tracked)
     metrics = Metrics(args.metrics_window)
+    kernel = KernelStats() if args.kernel_stats else None
     reporter = Reporter(args)
     analyzer = DiagnosticAnalyzer(
         top=args.diagnostic_top,
@@ -1219,6 +1319,8 @@ def run(args: argparse.Namespace) -> int:
                 reporter.diagnostic_report = diagnostic_report if args.diagnostics else None
                 if archive is not None:
                     archive.append(diagnostic_report)
+            if kernel is not None:
+                reporter.kernel = kernel.collect(snapshot.monotonic)
             reporter.emit(result, connections, metric_values, cycle)
             if args.watch <= 0 or (args.cycles and cycle >= args.cycles):
                 break
